@@ -252,6 +252,43 @@ async function clearMemberOverwrites(guild, memberId) {
   return failedChannels;
 }
 
+// Sends the quarantine notice in the configured quarantine channel.
+async function sendQuarantineNotice(guild, channelId, member) {
+  try {
+    const channel = await guild.channels.fetch(channelId).catch(() => null);
+
+    if (!channel || !channel.isTextBased() || typeof channel.send !== 'function') {
+      console.warn(`[Quarantine] Could not find a usable quarantine channel (${channelId}).`);
+      return;
+    }
+
+    const embed = new EmbedBuilder()
+      .setColor('#ef4444')
+      .setTitle("You've Been Quarantined")
+      .setDescription(
+        [
+          'You have been quarantined.',
+          '',
+          'You lost access to the server until further notice.',
+          '',
+          'The staff team will be with you shortly.',
+        ].join('\n')
+      );
+
+    await channel.send({
+      content: `<@${member.id}>`,
+      embeds: [embed],
+      allowedMentions: {
+        parse: [],
+        users: [member.id],
+        roles: [],
+      },
+    });
+  } catch (err) {
+    console.error('[Quarantine] Failed to send quarantine notice:', err);
+  }
+}
+
 function buildHelp(prefix) {
   return new EmbedBuilder()
     .setColor('#ef4444')
@@ -590,6 +627,9 @@ async function handleQuarantine(client, message, args) {
       embeds: [makeEmbed('#ef4444', 'Quarantine Failed', 'Failed to set quarantine role. Check bot permissions and role hierarchy.')]
     });
   }
+
+  // Send the notice and ping the quarantined user in the quarantine channel.
+  await sendQuarantineNotice(message.guild, cfg.channel_id, member);
 
   await message.reply({
     embeds: [
