@@ -51,13 +51,19 @@ const CARD_RARITY = Object.freeze({
   mythical: { label: 'Mythical', color: 0x111827 },
 });
 
-// Thresholds are out of 10,000. Mythical pulls are intentionally scarce:
-// Common pack: 0.10%, Rare pack: 0.25%, Mythical pack: 1.50%.
+// Thresholds are out of 10,000 for each card roll.
+// Common packs: 93% Common, 7% Rare, 0% Mythical.
+// Rare packs: 78% Common, 22% Rare, 0% Mythical.
+// Mythical packs: 60% Common, 35.5% Rare, 4.5% Mythical.
+// At 4.5% per card across ten cards, a Mythical pack averages about
+// one Mythical card every 2.2 packs. A separate cap limits it to two.
 const PACK_DROP_RATES = Object.freeze({
-  common: [9300, 9990, 10000],
-  rare: [7800, 9975, 10000],
-  mythical: [6000, 9850, 10000],
+  common: Object.freeze([9300, 10000, 10000]),
+  rare: Object.freeze([7800, 10000, 10000]),
+  mythical: Object.freeze([6000, 9550, 10000]),
 });
+
+const MAX_MYTHICAL_PER_PACK = 2;
 
 // Shiny is an independent property, not a card rarity. A shiny Pidgey remains
 // Common/Rare/Mythical according to its normal rarity roll.
@@ -533,10 +539,18 @@ function addQuestProgress(guildId, userId, metric, amount, now = Date.now()) {
   }
 }
 
-function chooseRarity(packType) {
+function chooseRarity(packType, mythicalCount = 0) {
   const type = normalizePackType(packType);
   const rates = PACK_DROP_RATES[type];
+  if (!rates) throw new Error(`Unsupported pack type: ${type}`);
+
   const roll = crypto.randomInt(10000);
+
+  // Mythical cards are exclusive to Mythical Packs. Once two have been
+  // rolled in the current pack, the remaining cards can only be Common/Rare.
+  if (type !== 'mythical' || mythicalCount >= MAX_MYTHICAL_PER_PACK) {
+    return roll < rates[0] ? 'common' : 'rare';
+  }
 
   if (roll < rates[0]) return 'common';
   if (roll < rates[1]) return 'rare';
@@ -550,24 +564,30 @@ function pickSpecies(rarity) {
   return pool[crypto.randomInt(pool.length)];
 }
 
-function pickAvailableSpecies(requestedRarity) {
-  const preferred = pickSpecies(requestedRarity);
-  if (preferred) {
-    return {
-      species: preferred,
-      rarity: requestedRarity,
-    };
+function pickAvailableSpecies(requestedRarity, packType) {
+  const type = normalizePackType(packType);
+  const allowedRarities = type === 'mythical'
+    ? ['mythical', 'rare', 'common']
+    : ['common', 'rare'];
+
+  // Prefer the requested rarity, then fall back only within the tiers that
+  // this pack type is allowed to produce. This prevents a missing Common or
+  // Rare species pool from accidentally granting a Mythical card.
+  let preference;
+  if (requestedRarity === 'mythical') {
+    preference = ['mythical', 'rare', 'common'];
+  } else if (requestedRarity === 'rare') {
+    preference = ['rare', 'common'];
+  } else {
+    preference = ['common', 'rare'];
   }
 
-  // If a rarity has not been populated yet, fall back to an available pool
-  // and use that species' actual rarity rather than mislabelling the card.
-  for (const fallback of ['common', 'rare', 'mythical']) {
-    const species = pickSpecies(fallback);
+  for (const rarity of preference) {
+    if (!allowedRarities.includes(rarity)) continue;
+
+    const species = pickSpecies(rarity);
     if (species) {
-      return {
-        species,
-        rarity: fallback,
-      };
+      return { species, rarity };
     }
   }
 
@@ -630,14 +650,17 @@ function openPack(guildId, userId, packType, now = Date.now()) {
     }
 
     const generated = [];
+    let mythicalCount = 0;
 
     for (let index = 0; index < CARDS_PER_PACK; index++) {
-      const wantedRarity = chooseRarity(type);
-      const selected = pickAvailableSpecies(wantedRarity);
+      const wantedRarity = chooseRarity(type, mythicalCount);
+      const selected = pickAvailableSpecies(wantedRarity, type);
 
       if (!selected) {
         return { ok: false, code: 'species_not_synced' };
       }
+
+      if (selected.rarity === 'mythical') mythicalCount++;
 
       generated.push({
         ...selected,
@@ -2058,6 +2081,7 @@ module.exports = {
   PACK_TYPES,
   CARD_RARITY,
   PACK_DROP_RATES,
+  MAX_MYTHICAL_PER_PACK,
   SHINY_CHANCE_DENOMINATOR,
   BURN_REWARDS,
   OPEN_COOLDOWN_MS,
