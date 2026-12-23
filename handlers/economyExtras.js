@@ -1,8 +1,20 @@
+
+'use strict';
+
 const { EmbedBuilder } = require('discord.js');
 const economy = require('./economy');
 
 const db = economy.db;
 const DEFAULT_COLOR = '#5b0000';
+
+// ============================================================
+// GIVE LIMITS
+// ============================================================
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const GIVE_RECIPIENT_DAILY_LIMIT = 5_000_000;
+const GIVE_SENDER_3DAY_LIMIT = 15_000_000;
 
 if (!db) {
   throw new Error(
@@ -127,6 +139,44 @@ const insertTransactionStmt = db.prepare(`
 `);
 
 // ============================================================
+// GIVE LIMIT QUERY
+// Only regular outgoing "give" transactions count.
+// Loan transactions with a different type are excluded.
+// ============================================================
+
+const getGiveLimitTotalsStmt = db.prepare(`
+  SELECT
+    COALESCE(
+      SUM(
+        CASE
+          WHEN timestamp >= ? AND reason = ?
+          THEN amount
+          ELSE 0
+        END
+      ),
+      0
+    ) AS recipient_24h,
+
+    COALESCE(
+      SUM(
+        CASE
+          WHEN timestamp >= ?
+          THEN amount
+          ELSE 0
+        END
+      ),
+      0
+    ) AS sender_72h
+
+  FROM economy_transactions
+
+  WHERE guild_id = ?
+    AND user_id = ?
+    AND actor_id = ?
+    AND type = 'give'
+`);
+
+// ============================================================
 // INTERNAL HELPERS
 // ============================================================
 
@@ -191,7 +241,7 @@ function depositToBank(guildId, userId, requestedAmount) {
   ) {
     return {
       ok: false,
-      code: 'invalid_amount',
+      code: 'invalid_amount'
     };
   }
 
@@ -209,7 +259,7 @@ function depositToBank(guildId, userId, requestedAmount) {
     if (amount <= 0) {
       return {
         ok: false,
-        code: 'empty_wallet',
+        code: 'empty_wallet'
       };
     }
 
@@ -217,7 +267,7 @@ function depositToBank(guildId, userId, requestedAmount) {
       return {
         ok: false,
         code: 'insufficient_wallet',
-        wallet,
+        wallet
       };
     }
 
@@ -231,7 +281,7 @@ function depositToBank(guildId, userId, requestedAmount) {
     if (removed.changes !== 1) {
       return {
         ok: false,
-        code: 'insufficient_wallet',
+        code: 'insufficient_wallet'
       };
     }
 
@@ -256,7 +306,7 @@ function depositToBank(guildId, userId, requestedAmount) {
       ok: true,
       amount,
       wallet: wallet - amount,
-      bank: bank + amount,
+      bank: bank + amount
     };
   })();
 }
@@ -277,7 +327,7 @@ function withdrawFromBank(guildId, userId, requestedAmount) {
   ) {
     return {
       ok: false,
-      code: 'invalid_amount',
+      code: 'invalid_amount'
     };
   }
 
@@ -295,7 +345,7 @@ function withdrawFromBank(guildId, userId, requestedAmount) {
     if (amount <= 0) {
       return {
         ok: false,
-        code: 'empty_bank',
+        code: 'empty_bank'
       };
     }
 
@@ -303,7 +353,7 @@ function withdrawFromBank(guildId, userId, requestedAmount) {
       return {
         ok: false,
         code: 'insufficient_bank',
-        bank,
+        bank
       };
     }
 
@@ -318,7 +368,7 @@ function withdrawFromBank(guildId, userId, requestedAmount) {
     if (removed.changes !== 1) {
       return {
         ok: false,
-        code: 'insufficient_bank',
+        code: 'insufficient_bank'
       };
     }
 
@@ -338,7 +388,7 @@ function withdrawFromBank(guildId, userId, requestedAmount) {
       ok: true,
       amount,
       wallet: wallet + amount,
-      bank: bank - amount,
+      bank: bank - amount
     };
   })();
 }
@@ -354,24 +404,75 @@ function transferCash(guildId, senderId, recipientId, amount) {
 
   amount = Number(amount);
 
-  if (
-    !Number.isSafeInteger(amount) ||
-    amount <= 0
-  ) {
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
     return {
       ok: false,
-      code: 'invalid_amount',
+      code: 'invalid_amount'
     };
   }
 
   if (sender === recipient) {
     return {
       ok: false,
-      code: 'self_transfer',
+      code: 'self_transfer'
     };
   }
 
   return db.transaction(() => {
+    const now = Date.now();
+
+    const totals = getGiveLimitTotalsStmt.get(
+      now - DAY_MS,
+      `Crowns transferred to user ${recipient}`,
+      now - (3 * DAY_MS),
+      gid,
+      sender,
+      sender
+    );
+
+    const sentToRecipient24h = Number(
+      totals?.recipient_24h || 0
+    );
+
+    const sentBySender72h = Number(
+      totals?.sender_72h || 0
+    );
+
+    // 5 million to the same recipient in 24 hours.
+    if (
+      sentToRecipient24h + amount >
+      GIVE_RECIPIENT_DAILY_LIMIT
+    ) {
+      return {
+        ok: false,
+        code: 'recipient_daily_limit',
+        sent: sentToRecipient24h,
+        remaining: Math.max(
+          0,
+          GIVE_RECIPIENT_DAILY_LIMIT - sentToRecipient24h
+        ),
+        limit: GIVE_RECIPIENT_DAILY_LIMIT
+      };
+    }
+
+    // 15 million total across all recipients in 72 hours.
+    if (
+      sentBySender72h + amount >
+      GIVE_SENDER_3DAY_LIMIT
+    ) {
+      return {
+        ok: false,
+        code: 'sender_three_day_limit',
+        sent: sentBySender72h,
+        remaining: Math.max(
+          0,
+          GIVE_SENDER_3DAY_LIMIT - sentBySender72h
+        ),
+        limit: GIVE_SENDER_3DAY_LIMIT
+      };
+    }
+
+    // Remove Crowns from sender.
     const removed = economy.removeCrowns(
       gid,
       sender,
@@ -380,6 +481,7 @@ function transferCash(guildId, senderId, recipientId, amount) {
         actorId: sender,
         type: 'give',
         reason: `Crowns transferred to user ${recipient}`,
+        timestamp: now
       }
     );
 
@@ -387,10 +489,11 @@ function transferCash(guildId, senderId, recipientId, amount) {
       return {
         ok: false,
         code: 'insufficient_wallet',
-        wallet: economy.getBalance(gid, sender),
+        wallet: economy.getBalance(gid, sender)
       };
     }
 
+    // Credit recipient.
     const added = economy.addCrowns(
       gid,
       recipient,
@@ -399,6 +502,7 @@ function transferCash(guildId, senderId, recipientId, amount) {
         actorId: sender,
         type: 'receive',
         reason: `Crowns received from user ${sender}`,
+        timestamp: now
       }
     );
 
@@ -412,7 +516,7 @@ function transferCash(guildId, senderId, recipientId, amount) {
       ok: true,
       amount,
       senderBalance: economy.getBalance(gid, sender),
-      recipientBalance: economy.getBalance(gid, recipient),
+      recipientBalance: economy.getBalance(gid, recipient)
     };
   })();
 }
@@ -445,7 +549,7 @@ function claimReward(
   ) {
     return {
       ok: false,
-      code: 'invalid_reward',
+      code: 'invalid_reward'
     };
   }
 
@@ -469,7 +573,7 @@ function claimReward(
           ok: false,
           code: 'cooldown',
           remainingMs,
-          nextClaimAt: lastClaimedAt + cooldownMs,
+          nextClaimAt: lastClaimedAt + cooldownMs
         };
       }
     }
@@ -481,7 +585,7 @@ function claimReward(
       {
         type: `${type}_reward`,
         reason: `${type} reward claim`,
-        timestamp: now,
+        timestamp: now
       }
     );
 
@@ -502,7 +606,7 @@ function claimReward(
       ok: true,
       amount,
       claimedAt: now,
-      nextClaimAt: now + cooldownMs,
+      nextClaimAt: now + cooldownMs
     };
   })();
 }
@@ -515,46 +619,40 @@ function parseAmount(raw, allowAll = false) {
   if (raw === undefined || raw === null) {
     return {
       ok: false,
-      code: 'missing_amount',
+      code: 'missing_amount'
     };
   }
 
   const value = String(raw).trim();
 
-  if (
-    allowAll &&
-    value.toLowerCase() === 'all'
-  ) {
+  if (allowAll && value.toLowerCase() === 'all') {
     return {
       ok: true,
       all: true,
-      amount: 'all',
+      amount: 'all'
     };
   }
 
   if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(value)) {
     return {
       ok: false,
-      code: 'invalid_amount',
+      code: 'invalid_amount'
     };
   }
 
   const amount = Number(value.replace(/,/g, ''));
 
-  if (
-    !Number.isSafeInteger(amount) ||
-    amount <= 0
-  ) {
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
     return {
       ok: false,
-      code: 'invalid_amount',
+      code: 'invalid_amount'
     };
   }
 
   return {
     ok: true,
     all: false,
-    amount,
+    amount
   };
 }
 
@@ -568,7 +666,7 @@ function buildEmbed(message, data = {}) {
       title: data.title,
       description: data.description,
       thumbnail: data.thumbnail,
-      footer: data.footer,
+      footer: data.footer
     });
 
     if (data.thumbnail) {
@@ -578,7 +676,7 @@ function buildEmbed(message, data = {}) {
     if (data.footer) {
       if (typeof data.footer === 'string') {
         embed.setFooter({
-          text: data.footer,
+          text: data.footer
         });
       } else {
         embed.setFooter(data.footer);
@@ -607,7 +705,7 @@ function buildEmbed(message, data = {}) {
   if (data.footer) {
     if (typeof data.footer === 'string') {
       embed.setFooter({
-        text: data.footer,
+        text: data.footer
       });
     } else {
       embed.setFooter(data.footer);
@@ -655,6 +753,10 @@ function formatDuration(ms) {
   return parts.join(' ');
 }
 
+// ============================================================
+// EXPORTS
+// ============================================================
+
 module.exports = {
   getBankBalance,
   depositToBank,
@@ -664,5 +766,5 @@ module.exports = {
   parseAmount,
   buildEmbed,
   formatMoney,
-  formatDuration,
+  formatDuration
 };
