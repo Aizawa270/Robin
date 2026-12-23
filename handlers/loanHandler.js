@@ -12,8 +12,6 @@ const db = economy.db;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LOAN_TERM_MS = 5 * DAY_MS;
-const MAX_SEND_3D = 5_000_000;
-const MAX_SEND_TO_ONE_DAY = 2_000_000;
 const DEFAULT_COLOR = '#5b0000';
 const MUTED_COLOR = '#777777';
 const SUCCESS_COLOR = '#2f855a';
@@ -261,52 +259,6 @@ function historyButtons(viewerId, targetId, page, pages) {
 
 function getSettings(guildId) {
   return q.getSettings.get(String(guildId)) || null;
-}
-
-function checkSendLimits(guildId, senderId, recipientId, amount, now = Date.now()) {
-  const gid = String(guildId);
-  const sender = String(senderId);
-  const recipient = String(recipientId);
-  const value = Number(amount);
-  if (!Number.isSafeInteger(value) || value <= 0) {
-    return { ok: false, code: 'invalid_amount', message: 'Enter a valid amount of Crowns.' };
-  }
-
-  const total3d = Number(db.prepare(`
-    SELECT COALESCE(SUM(amount), 0) AS total
-    FROM economy_transactions
-    WHERE guild_id = ? AND user_id = ? AND type = 'give' AND timestamp >= ?
-  `).get(gid, sender, Number(now) - 3 * DAY_MS)?.total || 0);
-
-  const sameRecipient1d = Number(db.prepare(`
-    SELECT COALESCE(SUM(amount), 0) AS total
-    FROM economy_transactions
-    WHERE guild_id = ? AND user_id = ? AND type = 'give'
-      AND reason = ? AND timestamp >= ?
-  `).get(
-    gid,
-    sender,
-    `Crowns transferred to user ${recipient}`,
-    Number(now) - DAY_MS
-  )?.total || 0);
-
-  if (total3d + value > MAX_SEND_3D) {
-    return {
-      ok: false,
-      code: 'send_limit_3day',
-      message: `The 3-day sending limit is ${money(MAX_SEND_3D)}. You have already sent ${money(total3d)} in this window.`,
-    };
-  }
-
-  if (sameRecipient1d + value > MAX_SEND_TO_ONE_DAY) {
-    return {
-      ok: false,
-      code: 'recipient_daily_limit',
-      message: `The 24-hour limit to this member is ${money(MAX_SEND_TO_ONE_DAY)}. You have already sent ${money(sameRecipient1d)} to them in this window.`,
-    };
-  }
-
-  return { ok: true, sent3d: total3d, sentToRecipient1d: sameRecipient1d };
 }
 
 function buildLoanEmbed(loan, status = loan.status) {
@@ -824,13 +776,10 @@ function acceptLoan(guildId, loanId, borrowerId, now = Date.now()) {
       return { ok: false, message: 'The lender no longer has enough Crowns. The request remains pending.' };
     }
 
-    const limits = checkSendLimits(guildId, loan.lender_id, borrowerId, Number(loan.principal), now);
-    if (!limits.ok) return { ok: false, message: `${limits.message} The request remains pending.` };
-
     const removed = economy.removeCrowns(guildId, loan.lender_id, Number(loan.principal), {
       actorId: borrowerId,
-      type: 'give',
-      reason: `Crowns transferred to user ${borrowerId}`,
+      type: 'loan_disbursement',
+      reason: `Loan #${loan.id} disbursed to borrower ${borrowerId}`,
       timestamp: Number(now),
     });
     if (!removed) return { ok: false, message: 'The lender no longer has enough Crowns. The request remains pending.' };
@@ -1024,7 +973,6 @@ module.exports = {
   getSettings,
   setLoanSettings,
   removeLoanSettings,
-  checkSendLimits,
   createLoan,
   // Compatibility alias in case another local file still calls the old method.
   createLoanRequest: createLoan,
