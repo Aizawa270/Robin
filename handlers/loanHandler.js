@@ -145,6 +145,11 @@ const q = {
     SET status = 'active', approved_at = ?, due_at = ?, decided_by = ?, decided_at = ?
     WHERE id = ? AND guild_id = ? AND status = 'pending'
   `),
+  updateDeclined: db.prepare(`
+    UPDATE economy_loans
+    SET status = 'declined', decided_by = ?, decided_at = ?, completed_at = ?
+    WHERE id = ? AND guild_id = ? AND status = 'pending'
+  `),
   updatePayment: db.prepare(`
     UPDATE economy_loans
     SET total_paid = ?, principal_paid = ?, status = ?, completed_at = ?
@@ -198,6 +203,19 @@ function progressBar(paid, total, width = 14) {
   const pct = total > 0 ? Math.max(0, Math.min(1, paid / total)) : 0;
   const filled = Math.round(pct * width);
   return `${'█'.repeat(filled)}${'░'.repeat(width - filled)}  ${(pct * 100).toFixed(1)}%`;
+}
+
+function requestButtons(loanId) {
+  return [new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`loan:accept:${loanId}`)
+      .setLabel('Accept')
+      .setStyle(ButtonStyle.Success),
+    new ButtonBuilder()
+      .setCustomId(`loan:decline:${loanId}`)
+      .setLabel('Decline')
+      .setStyle(ButtonStyle.Danger)
+  )];
 }
 
 function historyButtons(viewerId, targetId, page, pages) {
@@ -277,35 +295,42 @@ function buildLoanEmbed(loan, status = loan.status) {
     ? SUCCESS_COLOR
     : status === 'defaulted'
       ? ERROR_COLOR
-      : status === 'denied'
+      : status === 'declined'
         ? MUTED_COLOR
-        : DEFAULT_COLOR;
+        : status === 'active'
+          ? SUCCESS_COLOR
+          : DEFAULT_COLOR;
 
+  const titleStatus = status.charAt(0).toUpperCase() + status.slice(1);
   const embed = new EmbedBuilder()
     .setColor(color)
-    .setTitle(`Loan #${loan.id} · ${status.charAt(0).toUpperCase()}${status.slice(1)}`)
+    .setTitle(`Loan #${loan.id} · ${titleStatus}`)
     .setTimestamp();
 
   if (status === 'pending') {
-    embed.setDescription(`${lender} → ${borrower}`);
+    embed.setDescription(`${lender} offered a loan to ${borrower}.`);
     embed.addFields(
-      { name: 'Amount', value: money(loan.principal), inline: true },
+      { name: 'Loan Amount', value: money(loan.principal), inline: true },
       { name: 'Total Due', value: money(loan.total_due), inline: true }
     );
+    if (Number(loan.interest_amount) > 0) {
+      embed.addFields({ name: 'Interest', value: `${formatRate(loan.interest_rate)} · ${money(loan.interest_amount)}`, inline: true });
+    }
+    embed.setFooter({ text: 'Only the borrower can accept or decline. No Crowns move until accepted.' });
     return embed;
   }
 
-  if (status === 'denied') {
-    embed.setDescription(`${lender} → ${borrower}`);
-    embed.addFields({ name: 'Amount', value: money(loan.principal), inline: true });
+  if (status === 'declined') {
+    embed.setDescription(`${borrower} declined the loan offered by ${lender}.`);
+    embed.addFields({ name: 'Loan Amount', value: money(loan.principal), inline: true });
     return embed;
   }
 
   if (status === 'active') {
     const dueTs = Math.floor(Number(loan.due_at) / 1000);
-    embed.setDescription(`${borrower} · borrowed from · ${lender}`);
+    embed.setDescription(`${borrower} received a loan from ${lender}.`);
     embed.addFields(
-      { name: 'Principal', value: money(loan.principal), inline: true },
+      { name: 'Received Loan', value: money(loan.principal), inline: true },
       { name: 'Total Due', value: money(loan.total_due), inline: true },
       { name: 'Paid', value: money(totalPaid), inline: true },
       { name: 'Remaining', value: money(remaining), inline: true },
@@ -319,9 +344,9 @@ function buildLoanEmbed(loan, status = loan.status) {
   }
 
   if (status === 'repaid') {
-    embed.setDescription(`${borrower} → ${lender}`);
+    embed.setDescription(`${borrower} repaid the loan to ${lender}.`);
     embed.addFields(
-      { name: 'Principal', value: money(loan.principal), inline: true },
+      { name: 'Received Loan', value: money(loan.principal), inline: true },
       { name: 'Total Repaid', value: money(loan.total_due), inline: true }
     );
     if (Number(loan.interest_amount) > 0) {
@@ -331,13 +356,13 @@ function buildLoanEmbed(loan, status = loan.status) {
   }
 
   if (status === 'defaulted') {
-    embed.setDescription(`${borrower} · ${lender}`);
+    embed.setDescription(`${borrower} did not finish repaying the loan from ${lender}.`);
     embed.addFields(
-      { name: 'Principal', value: money(loan.principal), inline: true },
+      { name: 'Received Loan', value: money(loan.principal), inline: true },
       { name: 'Paid', value: money(totalPaid), inline: true },
       { name: 'Deduction', value: money(loan.penalty_amount), inline: true },
       { name: 'Returned to Lender', value: money(loan.refund_amount), inline: true },
-      { name: 'Unpaid Principal', value: money(principalRemaining), inline: true }
+      { name: 'Unpaid Amount', value: money(principalRemaining), inline: true }
     );
   }
 
@@ -587,15 +612,22 @@ async function createLoan(client, message, borrowerId, principal, rate = 0) {
   if (typeof economy.isRegistered === 'function' && !economy.isRegistered(guildId, borrower)) {
     return { ok: false, message: 'The borrower must register for the economy first.' };
   }
-  if (q.getActiveForBorrower.get(guildId, borrower)) {
-    return { ok: false, message: 'This member already has an active loan.' };
+  const existing = db.prepare(`
+    SELECT id, status FROM economy_loans
+    WHERE guild_id = ? AND borrower_id = ? AND status IN ('pending', 'active')
+    LIMIT 1
+  `).get(guildId, borrower);
+  if (existing) {
+    return {
+      ok: false,
+      message: existing.status === 'pending'
+        ? 'This member already has a loan request waiting for their response.'
+        : 'This member already has an active loan.'
+    };
   }
   if (economy.getBalance(guildId, borrower) < 0) {
     return { ok: false, message: 'This member must clear their negative Crown balance before receiving another loan.' };
   }
-
-  const limits = checkSendLimits(guildId, lenderId, borrower, principal);
-  if (!limits.ok) return { ok: false, message: limits.message };
 
   const interestAmount = Math.round(Number(principal) * (Number(rate) / 100));
   const totalDue = Number(principal) + interestAmount;
@@ -622,32 +654,23 @@ async function createLoan(client, message, borrowerId, principal, rate = 0) {
   }
 
   const now = Date.now();
-  const dueAt = now + LOAN_TERM_MS;
-  const issueTx = db.transaction(() => {
-    if (q.getActiveForBorrower.get(guildId, borrower)) {
-      return { ok: false, message: 'This member already has an active loan.' };
+  const insertTx = db.transaction(() => {
+    const pendingOrActive = db.prepare(`
+      SELECT id, status FROM economy_loans
+      WHERE guild_id = ? AND borrower_id = ? AND status IN ('pending', 'active')
+      LIMIT 1
+    `).get(guildId, borrower);
+    if (pendingOrActive) {
+      return {
+        ok: false,
+        message: pendingOrActive.status === 'pending'
+          ? 'This member already has a loan request waiting for their response.'
+          : 'This member already has an active loan.'
+      };
     }
     if (economy.getBalance(guildId, lenderId) < principal) {
       return { ok: false, message: 'Your wallet balance is no longer high enough.' };
     }
-    const currentLimits = checkSendLimits(guildId, lenderId, borrower, principal, now);
-    if (!currentLimits.ok) return { ok: false, message: currentLimits.message };
-
-    const removed = economy.removeCrowns(guildId, lenderId, principal, {
-      actorId: lenderId,
-      type: 'give',
-      reason: `Crowns transferred to user ${borrower}`,
-      timestamp: now,
-    });
-    if (!removed) return { ok: false, message: 'Your wallet balance changed. Try again.' };
-
-    const added = economy.addCrowns(guildId, borrower, principal, {
-      actorId: lenderId,
-      type: 'receive',
-      reason: `Crowns received from user ${lenderId}`,
-      timestamp: now,
-    });
-    if (!added) throw new Error('Could not credit the borrower. The transaction was rolled back.');
 
     const inserted = q.insertLoan.run(
       guildId,
@@ -659,33 +682,96 @@ async function createLoan(client, message, borrowerId, principal, rate = 0) {
       totalDue,
       now
     );
-    const loanId = Number(inserted.lastInsertRowid);
-    const activated = q.updateActive.run(now, dueAt, lenderId, now, loanId, guildId);
-    if (activated.changes !== 1) throw new Error(`Could not activate loan #${loanId}.`);
-
-    return { ok: true, loan: q.getLoan.get(loanId, guildId) };
+    return { ok: true, loanId: Number(inserted.lastInsertRowid) };
   });
 
-  const issued = issueTx();
-  if (!issued.ok) return issued;
+  const created = insertTx();
+  if (!created.ok) return created;
 
-  let logPosted = false;
+  const pendingLoan = q.getLoan.get(created.loanId, guildId);
   try {
     const sent = await channel.send({
-      embeds: [buildLoanEmbed(issued.loan)],
+      embeds: [buildLoanEmbed(pendingLoan, 'pending')],
+      components: requestButtons(created.loanId),
       allowedMentions: { parse: [] },
     });
-    q.saveMessage.run(String(channel.id), String(sent.id), Number(issued.loan.id), guildId);
-    logPosted = true;
+    q.saveMessage.run(String(channel.id), String(sent.id), created.loanId, guildId);
   } catch (error) {
-    console.error('[Loans] Loan was issued, but its log could not be posted:', error);
+    console.error('[Loans] Could not post the loan request:', error);
+    db.prepare(`DELETE FROM economy_loans WHERE id = ? AND guild_id = ? AND status = 'pending'`)
+      .run(created.loanId, guildId);
+    return { ok: false, message: 'I could not post the loan request. Check the bot permissions in the loan log channel.' };
   }
 
   return {
     ok: true,
-    loan: q.getLoan.get(Number(issued.loan.id), guildId),
-    logPosted,
+    pending: true,
+    loan: q.getLoan.get(created.loanId, guildId),
   };
+}
+
+function acceptLoan(guildId, loanId, borrowerId, now = Date.now()) {
+  const acceptTx = db.transaction(() => {
+    const loan = q.getPendingForUpdate.get(Number(loanId), String(guildId));
+    if (!loan) return { ok: false, message: 'This loan request has already been answered or no longer exists.' };
+    if (String(loan.borrower_id) !== String(borrowerId)) {
+      return { ok: false, message: 'Only the person receiving this loan can accept it.' };
+    }
+
+    const otherLoan = db.prepare(`
+      SELECT id, status FROM economy_loans
+      WHERE guild_id = ? AND borrower_id = ? AND id != ? AND status IN ('pending', 'active')
+      LIMIT 1
+    `).get(String(guildId), String(borrowerId), Number(loanId));
+    if (otherLoan) {
+      return { ok: false, message: 'You already have another pending or active loan.' };
+    }
+    if (economy.getBalance(guildId, borrowerId) < 0) {
+      return { ok: false, message: 'Your Crown balance must be cleared before accepting a loan.' };
+    }
+    if (economy.getBalance(guildId, loan.lender_id) < Number(loan.principal)) {
+      return { ok: false, message: 'The lender no longer has enough Crowns. The request remains pending.' };
+    }
+
+    const limits = checkSendLimits(guildId, loan.lender_id, borrowerId, Number(loan.principal), now);
+    if (!limits.ok) return { ok: false, message: `${limits.message} The request remains pending.` };
+
+    const removed = economy.removeCrowns(guildId, loan.lender_id, Number(loan.principal), {
+      actorId: borrowerId,
+      type: 'give',
+      reason: `Crowns transferred to user ${borrowerId}`,
+      timestamp: Number(now),
+    });
+    if (!removed) return { ok: false, message: 'The lender no longer has enough Crowns. The request remains pending.' };
+
+    const added = economy.addCrowns(guildId, borrowerId, Number(loan.principal), {
+      actorId: loan.lender_id,
+      type: 'receive',
+      reason: `Crowns received from user ${loan.lender_id}`,
+      timestamp: Number(now),
+    });
+    if (!added) throw new Error(`Could not credit borrower for loan #${loan.id}.`);
+
+    const dueAt = Number(now) + LOAN_TERM_MS;
+    const updated = q.updateActive.run(Number(now), dueAt, String(borrowerId), Number(now), Number(loan.id), String(guildId));
+    if (updated.changes !== 1) throw new Error(`Could not activate loan #${loan.id}.`);
+
+    return { ok: true, loan: q.getLoan.get(Number(loan.id), String(guildId)) };
+  });
+  return acceptTx();
+}
+
+function declineLoan(guildId, loanId, borrowerId, now = Date.now()) {
+  const loan = q.getPendingForUpdate.get(Number(loanId), String(guildId));
+  if (!loan) return { ok: false, message: 'This loan request has already been answered or no longer exists.' };
+  if (String(loan.borrower_id) !== String(borrowerId)) {
+    return { ok: false, message: 'Only the person receiving this loan can decline it.' };
+  }
+  const result = q.updateDeclined.run(
+    String(borrowerId), Number(now), Number(now), Number(loanId), String(guildId)
+  );
+  if (result.changes !== 1) return { ok: false, message: 'This loan request has already been answered.' };
+  return { ok: true, loan: q.getLoan.get(Number(loanId), String(guildId)) };
 }
 
 function repayLoan(guildId, borrowerId, lenderId, amount, now = Date.now()) {
@@ -766,15 +852,47 @@ async function handleHistoryInteraction(interaction, viewerId, targetId, page) {
 }
 
 async function onInteraction(interaction) {
-  if (!interaction.isButton?.() || !interaction.customId?.startsWith('loan:history:')) return;
+  if (!interaction.isButton?.() || !interaction.customId?.startsWith('loan:')) return;
   const parts = interaction.customId.split(':');
+
   try {
-    if (parts.length === 5) {
+    if (parts[1] === 'history' && parts.length === 5) {
       await handleHistoryInteraction(interaction, parts[2], parts[3], Number(parts[4]));
+      return;
+    }
+
+    if (['accept', 'decline'].includes(parts[1]) && parts.length === 3) {
+      if (!interaction.guildId) {
+        return interaction.reply({ content: 'Loan requests can only be answered inside their server.', ephemeral: true });
+      }
+
+      const loanId = Number(parts[2]);
+      const loan = q.getLoan.get(loanId, String(interaction.guildId));
+      if (!loan || loan.status !== 'pending') {
+        return interaction.reply({ content: 'This loan request has already been answered or no longer exists.', ephemeral: true });
+      }
+      if (String(interaction.user.id) !== String(loan.borrower_id)) {
+        return interaction.reply({ content: 'Only the borrower can accept or decline this loan.', ephemeral: true });
+      }
+
+      const result = parts[1] === 'accept'
+        ? acceptLoan(interaction.guildId, loanId, interaction.user.id)
+        : declineLoan(interaction.guildId, loanId, interaction.user.id);
+
+      if (!result.ok) {
+        return interaction.reply({ content: result.message, ephemeral: true });
+      }
+
+      await interaction.update({
+        embeds: [buildLoanEmbed(result.loan)],
+        components: [],
+        allowedMentions: { parse: [] },
+      });
+      return;
     }
   } catch (error) {
-    console.error('[Loans] History button failed:', error);
-    const payload = { content: 'Could not load that loan history page.', ephemeral: true };
+    console.error('[Loans] Button interaction failed:', error);
+    const payload = { content: 'Could not process that loan action.', ephemeral: true };
     if (interaction.replied || interaction.deferred) {
       await interaction.followUp(payload).catch(() => {});
     } else {
@@ -816,6 +934,9 @@ module.exports = {
   createLoan,
   // Compatibility alias in case another local file still calls the old method.
   createLoanRequest: createLoan,
+  acceptLoan,
+  declineLoan,
+  requestButtons,
   resolveTargetId,
   repayLoan,
   getHistoryPage,
