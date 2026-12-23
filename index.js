@@ -19,6 +19,9 @@ const economy = require('./handlers/economy');
 const shopSystem = require('./handlers/shopSystem');
 const pokemonSystem = require('./handlers/pokemonService');
 
+// ===== LOAN SYSTEM =====
+const loanHandler = require('./handlers/loanHandler');
+
 // ===== CLAN SYSTEM =====
 const clanService = require('./handlers/clanService');
 const clanCommand = require('./commands/economy/clan');
@@ -861,6 +864,14 @@ client.once('ready', async () => {
   economy.init(client);
   shopSystem.init(client);
 
+  // ===== LOAN SYSTEM INITIALIZATION =====
+  try {
+    loanHandler.init(client);
+    console.log('[Loans] Loan system initialized');
+  } catch (error) {
+    console.error('[Loans] Initialization failed:', error);
+  }
+
   // ===== POKÉMON SYSTEM INITIALIZATION =====
   pokemonSystem.init(client);
   console.log('[Pokémon] System initialized');
@@ -1491,6 +1502,12 @@ function closeDatabases() {
 
     if (client.vcDB?.open) client.vcDB.close();
     if (client.msgTrackerDB?.open) client.msgTrackerDB.close();
+
+    // Stop the loan overdue-check interval.
+    if (client._loanInterval) {
+      clearInterval(client._loanInterval);
+      client._loanInterval = null;
+    }
 
     // AI CHAT DATABASE CLEANUP
     try {
