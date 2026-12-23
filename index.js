@@ -865,12 +865,8 @@ client.once('ready', async () => {
   shopSystem.init(client);
 
   // ===== LOAN SYSTEM INITIALIZATION =====
-  try {
-    loanHandler.init(client);
-    console.log('[Loans] Loan system initialized');
-  } catch (error) {
-    console.error('[Loans] Initialization failed:', error);
-  }
+  loanHandler.init(client);
+  console.log('[Loans] Loan system initialized');
 
   // ===== POKÉMON SYSTEM INITIALIZATION =====
   pokemonSystem.init(client);
@@ -1502,12 +1498,6 @@ function closeDatabases() {
 
     if (client.vcDB?.open) client.vcDB.close();
     if (client.msgTrackerDB?.open) client.msgTrackerDB.close();
-
-    // Stop the loan overdue-check interval.
-    if (client._loanInterval) {
-      clearInterval(client._loanInterval);
-      client._loanInterval = null;
-    }
 
     // AI CHAT DATABASE CLEANUP
     try {
