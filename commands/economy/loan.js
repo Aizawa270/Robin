@@ -2,8 +2,7 @@
 
 const { EmbedBuilder, PermissionsBitField } = require('discord.js');
 const loanHandler = require('../../handlers/loanHandler');
-const economy = require('../../economy');
-
+const economy = require('../../handlers/economy');
 const DEFAULT_COLOR = '#5b0000';
 
 function makeEmbed(title, description, color = DEFAULT_COLOR) {
