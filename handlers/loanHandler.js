@@ -1,8 +1,7 @@
 'use strict';
 
 const { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, PermissionsBitField } = require('discord.js');
-const economy = require('../economy');
-
+const economy = require('./economy');
 const db = economy.db;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LOAN_TERM_MS = 5 * DAY_MS;
