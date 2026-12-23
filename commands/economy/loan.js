@@ -189,17 +189,15 @@ module.exports = {
     }
 
     const loan = result.loan;
-    const dueTs = Math.floor(Number(loan.due_at) / 1000);
-    const embed = makeEmbed(`Loan #${loan.id} Created`, `<@${borrowerId}> received ${loanHandler.money(loan.principal)}.`);
-    embed.addFields(
-      { name: 'Total Due', value: loanHandler.money(loan.total_due), inline: true },
-      { name: 'Deadline', value: `<t:${dueTs}:F>`, inline: true }
+    const embed = makeEmbed(
+      `Loan #${loan.id} Request Sent`,
+      `Your offer of ${loanHandler.money(loan.principal)} has been sent to <@${borrowerId}>.
+
+No Crowns have been transferred. The borrower must accept the request in the loan log channel.`,
+      DEFAULT_COLOR
     );
     if (Number(loan.interest_amount) > 0) {
-      embed.addFields({ name: 'Interest', value: `${Number(loan.interest_rate)}% · ${loanHandler.money(loan.interest_amount)}`, inline: true });
-    }
-    if (!result.logPosted) {
-      embed.setFooter({ text: 'Loan issued, but the log message could not be posted. Check bot channel permissions.' });
+      embed.addFields({ name: 'Total Due', value: loanHandler.money(loan.total_due), inline: true });
     }
 
     return message.reply({ embeds: [embed], allowedMentions: { parse: [] } });
