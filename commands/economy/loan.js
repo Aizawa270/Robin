@@ -188,18 +188,8 @@ module.exports = {
       return message.reply({ embeds: [makeEmbed('Loan Failed', result.message, WARNING_COLOR)] });
     }
 
-    const loan = result.loan;
-    const embed = makeEmbed(
-      `Loan #${loan.id} Request Sent`,
-      `Your offer of ${loanHandler.money(loan.principal)} has been sent to <@${borrowerId}>.
-
-No Crowns have been transferred. The borrower must accept the request in the loan log channel.`,
-      DEFAULT_COLOR
-    );
-    if (Number(loan.interest_amount) > 0) {
-      embed.addFields({ name: 'Total Due', value: loanHandler.money(loan.total_due), inline: true });
-    }
-
-    return message.reply({ embeds: [embed], allowedMentions: { parse: [] } });
+    // createLoan posts the interactive request in this command channel and
+    // sends a separate, non-interactive copy to the configured private log.
+    return;
   },
 };
