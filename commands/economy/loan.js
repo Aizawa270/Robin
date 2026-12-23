@@ -4,6 +4,9 @@ const { EmbedBuilder, PermissionsBitField } = require('discord.js');
 const loanHandler = require('../../handlers/loanHandler');
 const economy = require('../../handlers/economy');
 const DEFAULT_COLOR = '#5b0000';
+const ERROR_COLOR = '#9b2c2c';
+const WARNING_COLOR = '#b7791f';
+const SUCCESS_COLOR = '#2f855a';
 
 function makeEmbed(title, description, color = DEFAULT_COLOR) {
   return new EmbedBuilder()
@@ -23,6 +26,7 @@ function canConfigure(client, message) {
     ...(Array.isArray(client?.ownerIds) ? client.ownerIds.map(String) : []),
     ...(process.env.OWNER_ID ? [String(process.env.OWNER_ID)] : []),
   ]);
+
   return Boolean(
     message.guild && message.member && (
       message.guild.ownerId === message.author.id ||
@@ -33,62 +37,46 @@ function canConfigure(client, message) {
 }
 
 async function resolveMemberId(client, message, raw) {
-  const id = await loanHandler.resolveTargetId?.(client, message, raw, true);
-  if (id) return id;
+  return loanHandler.resolveTargetId(client, message, raw, true);
+}
+
+async function resolveLogChannel(client, message, raw) {
+  const mentioned = message.mentions.channels.first();
+  if (mentioned) {
+    return String(mentioned.guildId) === String(message.guild.id) && mentioned.isTextBased?.()
+      ? mentioned
+      : null;
+  }
 
   const query = String(raw || '').trim();
-  const mention = query.match(/^<@!?(\d{15,20})>$/);
-  const direct = mention?.[1] || (/^\d{15,20}$/.test(query) ? query : null);
-  if (direct) {
-    const member = await message.guild.members.fetch(direct).catch(() => null);
-    return member?.id || null;
-  }
-  if (typeof message.resolveUser === 'function') {
-    const user = await message.resolveUser(query).catch(() => null);
-    if (user) {
-      const member = await message.guild.members.fetch(user.id).catch(() => null);
-      return member?.id || null;
-    }
-  }
-  const matches = await message.guild.members.search({ query, limit: 10 }).catch(() => null);
-  if (matches?.size) {
-    const lower = query.toLowerCase();
-    const match = matches.find(member =>
-      member.user.username?.toLowerCase() === lower ||
-      member.user.globalName?.toLowerCase() === lower ||
-      member.displayName?.toLowerCase() === lower ||
-      member.user.tag?.toLowerCase() === lower
-    );
-    return match?.id || null;
-  }
-  return null;
+  const id = query.match(/^<#(\d{15,20})>$/)?.[1] || (/^\d{15,20}$/.test(query) ? query : null);
+  if (!id) return null;
+
+  const channel = await client.channels.fetch(id).catch(() => null);
+  if (!channel || String(channel.guildId) !== String(message.guild.id) || !channel.isTextBased?.()) return null;
+  return channel;
 }
 
 function helpEmbed(prefix) {
-  return makeEmbed(
-    'Loan System',
-    [
-      `\`${prefix}loan @user <amount> <interest%>\` — Request a loan approval.`,
-      `\`${prefix}loan repay @lender <amount>\` — Make an installment payment.`,
-      `\`${prefix}loan history [user/ID]\` — View loan history.` ,
-      `\`${prefix}loan setup #channel @reviewer-role\` — Configure approval reviews.`,
-      '',
-      'Loans have a five-day repayment period. Interest must be between 1% and 100%. Borrowers can have only one active loan at a time.',
-    ].join('\n')
-  );
+  return makeEmbed('Loan Commands', [
+    `\`${prefix}loan @user <amount> [interest%]\``,
+    `\`${prefix}loan repay @lender <amount>\``,
+    `\`${prefix}loan history [user/ID]\``,
+    `\`${prefix}loan logsetup #channel/ID\``,
+  ].join('\n'));
 }
 
 module.exports = {
   name: 'loan',
   aliases: ['loans'],
   category: 'economy',
-  description: 'Request, repay, and review loan history.',
-  usage: 'loan @user <amount> <interest%> | loan repay @user <amount> | loan history [user]',
+  description: 'Lend, repay, and view loan history.',
+  usage: 'loan @user <amount> [interest%] | loan repay @user <amount> | loan history [user] | loan logsetup #channel/ID',
   requiresEconomyRegistration: true,
 
   async execute(client, message, args) {
     if (!message.guild) {
-      return message.reply({ embeds: [makeEmbed('Server Only', 'The loan system can only be used inside a server.', '#9b2c2c')] });
+      return message.reply({ embeds: [makeEmbed('Server Only', 'This command can only be used in a server.', ERROR_COLOR)] });
     }
 
     const prefix = message.prefix || client.getPrefix?.(message.guild.id) || '$';
@@ -98,34 +86,27 @@ module.exports = {
       return message.reply({ embeds: [helpEmbed(prefix)] });
     }
 
-    if (sub === 'setup') {
+    if (sub === 'logsetup') {
       if (!canConfigure(client, message)) {
-        return message.reply({ embeds: [makeEmbed('Access Denied', 'Only the server owner, a server manager, or the bot owner can configure loan approvals.', '#9b2c2c')] });
+        return message.reply({ embeds: [makeEmbed('Access Denied', 'You cannot configure the loan log channel.', ERROR_COLOR)] });
       }
 
       const option = String(args[1] || '').toLowerCase();
       if (option === 'off') {
         loanHandler.removeLoanSettings(message.guild.id);
-        return message.reply({ embeds: [makeEmbed('Loan Setup Disabled', 'New loan requests are now disabled for this server. Existing active loans and repayments will continue to work.')] });
+        return message.reply({ embeds: [makeEmbed('Loan Logs Disabled', 'Loan logs are now disabled. Existing loans and repayments will continue.') ] });
       }
 
-      const channel = message.mentions.channels.first();
-      const role = message.mentions.roles.first();
-      if (!channel || !role || !channel.isTextBased?.()) {
+      const channel = await resolveLogChannel(client, message, args[1]);
+      if (!channel) {
         return message.reply({
-          embeds: [makeEmbed(
-            'Loan Setup',
-            `Usage: \`${prefix}loan setup #request-channel @reviewer-role\`\n\nThe channel is where approval requests will be posted. Members with the selected role can accept or deny requests. Server managers and the bot owner can also review them.`
-          )],
+          embeds: [makeEmbed('Loan Log Setup', `Use \`${prefix}loan logsetup #channel\` or \`${prefix}loan logsetup CHANNEL_ID\`.` , WARNING_COLOR)],
         });
       }
 
-      loanHandler.setLoanSettings(message.guild.id, channel.id, role.id, message.author.id);
+      loanHandler.setLoanSettings(message.guild.id, channel.id, message.author.id);
       return message.reply({
-        embeds: [makeEmbed(
-          'Loan Setup Saved',
-          `Approval requests will be posted in ${channel}.\nAuthorized reviewers: ${role}, server managers, the server owner, and the bot owner.`
-        )],
+        embeds: [makeEmbed('Loan Logs Set', `Loan logs will be posted in ${channel}.`)],
       });
     }
 
@@ -135,13 +116,14 @@ module.exports = {
       if (rawTarget) {
         targetId = await resolveMemberId(client, message, rawTarget);
         if (!targetId) {
-          const directId = rawTarget.match(/^<@!?(\d{15,20})>$/)?.[1] || (/^\d{15,20}$/.test(rawTarget) ? rawTarget : null);
+          const directId = rawTarget.match(/^<@!?([0-9]{15,20})>$/)?.[1] || (/^[0-9]{15,20}$/.test(rawTarget) ? rawTarget : null);
           if (!directId) {
-            return message.reply({ embeds: [makeEmbed('User Not Found', 'I could not resolve that username. Try mentioning the member or using their user ID.', '#9b2c2c')] });
+            return message.reply({ embeds: [makeEmbed('User Not Found', 'Mention a server member or provide their user ID.', ERROR_COLOR)] });
           }
           targetId = directId;
         }
       }
+
       const data = loanHandler.getHistoryPage(message.guild.id, targetId, 0);
       return message.reply({
         embeds: [loanHandler.buildHistoryEmbed(targetId, data)],
@@ -154,86 +136,72 @@ module.exports = {
       const lenderRaw = args[1];
       const amount = loanHandler.parseAmount(args[2]);
       if (!lenderRaw || !amount) {
-        return message.reply({ embeds: [makeEmbed('Invalid Usage', `Use \`${prefix}loan repay @lender <amount>\`. You can make multiple installments within the five-day repayment period.`, '#b7791f')] });
+        return message.reply({ embeds: [makeEmbed('Invalid Usage', `Use \`${prefix}loan repay @lender <amount>\`.`, WARNING_COLOR)] });
       }
+
       const lenderId = await resolveMemberId(client, message, lenderRaw);
       if (!lenderId) {
-        return message.reply({ embeds: [makeEmbed('User Not Found', 'I could not find that lender in this server.', '#9b2c2c')] });
+        return message.reply({ embeds: [makeEmbed('User Not Found', 'I could not find that lender in this server.', ERROR_COLOR)] });
       }
 
       await loanHandler.processOverdueLoans(client).catch(error => console.error('[Loans] Could not process overdue loans:', error));
       const result = loanHandler.repayLoan(message.guild.id, message.author.id, lenderId, amount);
       if (!result.ok) {
-        return message.reply({ embeds: [makeEmbed('Repayment Not Processed', result.message, '#b7791f')] });
+        return message.reply({ embeds: [makeEmbed('Repayment Failed', result.message, WARNING_COLOR)] });
       }
 
       const remaining = Math.max(0, Number(result.loan.total_due) - Number(result.loan.total_paid));
       const embed = makeEmbed(
-        result.completed ? 'Loan Fully Repaid' : 'Installment Received',
-        result.completed
-          ? `Your loan from <@${lenderId}> has been fully repaid. The final installment was ${loanHandler.money(result.amount)}.`
-          : `Your installment of ${loanHandler.money(result.amount)} was sent to <@${lenderId}>.\n\n**Remaining repayment:** ${loanHandler.money(remaining)}\n\n${progressText(result.loan.total_paid, result.loan.total_due)}`,
-        result.completed ? '#2f855a' : DEFAULT_COLOR
+        result.completed ? 'Loan Repaid' : 'Payment Received',
+        `Loan #${result.loan.id} · ${loanHandler.money(result.amount)}`,
+        result.completed ? SUCCESS_COLOR : DEFAULT_COLOR
       );
+      if (!result.completed) embed.addFields({ name: 'Remaining', value: loanHandler.money(remaining), inline: true });
       await message.reply({ embeds: [embed], allowedMentions: { parse: [] } });
-
-      const announcedLoan = result.loan;
-      const row = announcedLoan.review_channel_id && announcedLoan.review_message_id
-        ? await fetchAnnouncement(client, announcedLoan.review_channel_id, announcedLoan.review_message_id)
-        : null;
-      if (row) {
-        await row.edit({ embeds: [loanHandler.buildLoanEmbed(announcedLoan)], components: [] }).catch(() => {});
-      }
+      await loanHandler.updateLoanMessage(client, result.loan);
       return;
     }
 
     const borrowerId = await resolveMemberId(client, message, args[0]);
     const principal = loanHandler.parseAmount(args[1]);
-    const rate = loanHandler.parseInterest(args[2]);
+    const rate = args[2] === undefined ? 0 : loanHandler.parseInterest(args[2]);
+
     if (!borrowerId || !principal || rate === null) {
       return message.reply({
         embeds: [makeEmbed(
-          'Invalid Loan Request',
-          `Use \`${prefix}loan @user <amount> <interest%>\`.\nExample: \`${prefix}loan @user 800k 12.5\`\n\nInterest must be from 1% to 100%, including decimals.`,
-          '#b7791f'
+          'Invalid Loan',
+          `Use \`${prefix}loan @user <amount> [interest%]\`.\nExample: \`${prefix}loan @user 800k\``,
+          WARNING_COLOR
         )],
       });
     }
 
     if (borrowerId === message.author.id) {
-      return message.reply({ embeds: [makeEmbed('Invalid Borrower', 'You cannot request a loan to yourself.', '#9b2c2c')] });
+      return message.reply({ embeds: [makeEmbed('Invalid Member', 'You cannot lend Crowns to yourself.', ERROR_COLOR)] });
     }
     if (economy.getBalance(message.guild.id, message.author.id) < principal) {
-      return message.reply({ embeds: [makeEmbed('Insufficient Funds', `You need at least ${loanHandler.money(principal)} in your wallet to request this loan.`, '#9b2c2c')] });
+      return message.reply({ embeds: [makeEmbed('Insufficient Funds', `You need ${loanHandler.money(principal)} in your wallet.`, ERROR_COLOR)] });
     }
 
-    const result = await loanHandler.createLoanRequest(client, message, borrowerId, principal, rate);
+    const result = await loanHandler.createLoan(client, message, borrowerId, principal, rate);
     if (!result.ok) {
-      return message.reply({ embeds: [makeEmbed('Loan Request Not Sent', result.message, '#b7791f')] });
+      return message.reply({ embeds: [makeEmbed('Loan Failed', result.message, WARNING_COLOR)] });
     }
-    return message.reply({
-      embeds: [makeEmbed(
-        'Loan Request Sent',
-        `Your request to lend ${loanHandler.money(principal)} to <@${borrowerId}> at **${rate}% interest** has been posted for review.\n\nNo Crowns have been transferred yet. The lender will be charged only if the request is approved.`,
-      )],
-      allowedMentions: { parse: [] },
-    });
+
+    const loan = result.loan;
+    const dueTs = Math.floor(Number(loan.due_at) / 1000);
+    const embed = makeEmbed(`Loan #${loan.id} Created`, `<@${borrowerId}> received ${loanHandler.money(loan.principal)}.`);
+    embed.addFields(
+      { name: 'Total Due', value: loanHandler.money(loan.total_due), inline: true },
+      { name: 'Deadline', value: `<t:${dueTs}:F>`, inline: true }
+    );
+    if (Number(loan.interest_amount) > 0) {
+      embed.addFields({ name: 'Interest', value: `${Number(loan.interest_rate)}% · ${loanHandler.money(loan.interest_amount)}`, inline: true });
+    }
+    if (!result.logPosted) {
+      embed.setFooter({ text: 'Loan issued, but the log message could not be posted. Check bot channel permissions.' });
+    }
+
+    return message.reply({ embeds: [embed], allowedMentions: { parse: [] } });
   },
 };
-
-function progressText(paid, total) {
-  const pct = total > 0 ? Math.max(0, Math.min(1, Number(paid) / Number(total))) : 0;
-  const width = 14;
-  const filled = Math.round(pct * width);
-  return `\`${'█'.repeat(filled)}${'░'.repeat(width - filled)}\` **${(pct * 100).toFixed(1)}%**`;
-}
-
-async function fetchAnnouncement(client, channelId, messageId) {
-  try {
-    const channel = await client.channels.fetch(String(channelId));
-    if (!channel?.isTextBased?.() || typeof channel.messages?.fetch !== 'function') return null;
-    return await channel.messages.fetch(String(messageId));
-  } catch {
-    return null;
-  }
-}
