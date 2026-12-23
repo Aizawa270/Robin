@@ -145,12 +145,8 @@ module.exports = {
       return message.reply({
         embeds: [
           buildEmbed(message, {
-            title: 'Daily Recipient Limit Reached',
-            description:
-              `You can give this member a maximum of **${formatMoney(client, result.limit)}** ` +
-              'within any rolling 24-hour period.\n\n' +
-              `Already sent: **${formatMoney(client, result.sent)}**\n` +
-              `Remaining allowance: **${formatMoney(client, result.remaining)}**`
+            title: 'Give Limit Reached',
+            description: 'Maximum limit is **5,000,000 Crowns** per member every 24 hours.'
           })
         ]
       });
