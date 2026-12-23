@@ -87,7 +87,11 @@ db.exec(`
     penalty_amount INTEGER NOT NULL DEFAULT 0,
     refund_amount INTEGER NOT NULL DEFAULT 0,
     review_channel_id TEXT,
-    review_message_id TEXT
+    review_message_id TEXT,
+    request_channel_id TEXT,
+    request_message_id TEXT,
+    log_channel_id TEXT,
+    log_message_id TEXT
   );
 
   CREATE INDEX IF NOT EXISTS idx_economy_loans_borrower_status
@@ -117,6 +121,22 @@ db.exec(`
     ON economy_loan_payments (loan_id, paid_at);
 `);
 
+// Keep the borrower's interactive request separate from the private audit log.
+// The legacy review_* columns remain available for older loan records.
+function ensureLoanMessageColumns() {
+  const columns = new Set(db.prepare('PRAGMA table_info(economy_loans)').all().map(column => column.name));
+  const additions = [
+    ['request_channel_id', 'TEXT'],
+    ['request_message_id', 'TEXT'],
+    ['log_channel_id', 'TEXT'],
+    ['log_message_id', 'TEXT'],
+  ];
+  for (const [name, type] of additions) {
+    if (!columns.has(name)) db.exec(`ALTER TABLE economy_loans ADD COLUMN ${name} ${type}`);
+  }
+}
+ensureLoanMessageColumns();
+
 const q = {
   getSettings: db.prepare('SELECT * FROM economy_loan_settings WHERE guild_id = ?'),
   getLoan: db.prepare('SELECT * FROM economy_loans WHERE id = ? AND guild_id = ?'),
@@ -129,9 +149,14 @@ const q = {
     SELECT * FROM economy_loans
     WHERE id = ? AND guild_id = ? AND status = 'pending'
   `),
-  saveMessage: db.prepare(`
+  saveRequestMessage: db.prepare(`
     UPDATE economy_loans
-    SET review_channel_id = ?, review_message_id = ?
+    SET request_channel_id = ?, request_message_id = ?
+    WHERE id = ? AND guild_id = ?
+  `),
+  saveLogMessage: db.prepare(`
+    UPDATE economy_loans
+    SET log_channel_id = ?, log_message_id = ?
     WHERE id = ? AND guild_id = ?
   `),
   insertLoan: db.prepare(`
@@ -369,18 +394,44 @@ function buildLoanEmbed(loan, status = loan.status) {
   return embed;
 }
 
-async function updateLoanMessage(client, loan) {
-  if (!loan?.review_channel_id || !loan?.review_message_id) return false;
-  try {
-    const channel = await client.channels.fetch(String(loan.review_channel_id));
-    if (!channel?.isTextBased?.() || typeof channel.messages?.fetch !== 'function') return false;
-    const message = await channel.messages.fetch(String(loan.review_message_id));
-    await message.edit({ embeds: [buildLoanEmbed(loan)], components: [] });
-    return true;
-  } catch (error) {
-    console.warn(`[Loans] Could not update log for loan #${loan.id}:`, error?.message || error);
-    return false;
+async function updateLoanMessage(client, loan, options = {}) {
+  if (!loan) return false;
+
+  const updateRequest = options.updateRequest !== false;
+  const targets = [];
+
+  if (updateRequest && loan.request_channel_id && loan.request_message_id) {
+    targets.push({
+      channelId: loan.request_channel_id,
+      messageId: loan.request_message_id,
+      label: 'request',
+    });
   }
+
+  // review_* is the legacy location used by earlier versions for the log post.
+  const logChannelId = loan.log_channel_id || loan.review_channel_id;
+  const logMessageId = loan.log_message_id || loan.review_message_id;
+  if (logChannelId && logMessageId) {
+    targets.push({ channelId: logChannelId, messageId: logMessageId, label: 'log' });
+  }
+
+  let updatedAny = false;
+  for (const target of targets) {
+    try {
+      const channel = await client.channels.fetch(String(target.channelId));
+      if (!channel?.isTextBased?.() || typeof channel.messages?.fetch !== 'function') continue;
+      const sentMessage = await channel.messages.fetch(String(target.messageId));
+      await sentMessage.edit({
+        embeds: [buildLoanEmbed(loan)],
+        components: [],
+        allowedMentions: { parse: [] },
+      });
+      updatedAny = true;
+    } catch (error) {
+      console.warn(`[Loans] Could not update ${target.label} for loan #${loan.id}:`, error?.message || error);
+    }
+  }
+  return updatedAny;
 }
 
 function settleOverdueLoans(now = Date.now()) {
@@ -612,6 +663,7 @@ async function createLoan(client, message, borrowerId, principal, rate = 0) {
   if (typeof economy.isRegistered === 'function' && !economy.isRegistered(guildId, borrower)) {
     return { ok: false, message: 'The borrower must register for the economy first.' };
   }
+
   const existing = db.prepare(`
     SELECT id, status FROM economy_loans
     WHERE guild_id = ? AND borrower_id = ? AND status IN ('pending', 'active')
@@ -622,7 +674,7 @@ async function createLoan(client, message, borrowerId, principal, rate = 0) {
       ok: false,
       message: existing.status === 'pending'
         ? 'This member already has a loan request waiting for their response.'
-        : 'This member already has an active loan.'
+        : 'This member already has an active loan.',
     };
   }
   if (economy.getBalance(guildId, borrower) < 0) {
@@ -635,21 +687,40 @@ async function createLoan(client, message, borrowerId, principal, rate = 0) {
     return { ok: false, message: 'That loan amount is too large.' };
   }
 
-  const channel = await client.channels.fetch(String(settings.log_channel_id)).catch(() => null);
-  if (!channel?.isTextBased?.() || typeof channel.send !== 'function' || String(channel.guildId) !== guildId) {
+  // The request is posted where the command was used. The configured log
+  // channel receives a separate, non-interactive copy for staff records.
+  const requestChannel = message.channel;
+  if (!requestChannel?.isTextBased?.() || typeof message.reply !== 'function') {
+    return { ok: false, message: 'I cannot post the borrower request in this channel.' };
+  }
+
+  const logChannel = await client.channels.fetch(String(settings.log_channel_id)).catch(() => null);
+  if (!logChannel?.isTextBased?.() || typeof logChannel.send !== 'function' || String(logChannel.guildId) !== guildId) {
     return { ok: false, message: 'The configured loan log channel is unavailable. Check `loan logsetup`.' };
   }
 
   const botMember = message.guild.members.me;
-  const channelPermissions = botMember ? channel.permissionsFor?.(botMember) : null;
-  if (channelPermissions) {
+  const logPermissions = botMember ? logChannel.permissionsFor?.(botMember) : null;
+  if (logPermissions) {
     const required = [
       PermissionsBitField.Flags.ViewChannel,
       PermissionsBitField.Flags.SendMessages,
       PermissionsBitField.Flags.EmbedLinks,
     ];
-    if (!required.every(permission => channelPermissions.has(permission))) {
+    if (!required.every(permission => logPermissions.has(permission))) {
       return { ok: false, message: 'I need View Channel, Send Messages, and Embed Links permissions in the loan log channel.' };
+    }
+  }
+
+  const requestPermissions = botMember ? requestChannel.permissionsFor?.(botMember) : null;
+  if (requestPermissions) {
+    const required = [
+      PermissionsBitField.Flags.ViewChannel,
+      PermissionsBitField.Flags.SendMessages,
+      PermissionsBitField.Flags.EmbedLinks,
+    ];
+    if (!required.every(permission => requestPermissions.has(permission))) {
+      return { ok: false, message: 'I need View Channel, Send Messages, and Embed Links permissions in the channel where you used the loan command.' };
     }
   }
 
@@ -665,7 +736,7 @@ async function createLoan(client, message, borrowerId, principal, rate = 0) {
         ok: false,
         message: pendingOrActive.status === 'pending'
           ? 'This member already has a loan request waiting for their response.'
-          : 'This member already has an active loan.'
+          : 'This member already has an active loan.',
       };
     }
     if (economy.getBalance(guildId, lenderId) < principal) {
@@ -689,24 +760,44 @@ async function createLoan(client, message, borrowerId, principal, rate = 0) {
   if (!created.ok) return created;
 
   const pendingLoan = q.getLoan.get(created.loanId, guildId);
+  let requestMessage = null;
   try {
-    const sent = await channel.send({
+    // This is the only message that carries Accept / Decline buttons.
+    requestMessage = await message.reply({
       embeds: [buildLoanEmbed(pendingLoan, 'pending')],
       components: requestButtons(created.loanId),
+      allowedMentions: { parse: [], users: [borrower] },
+    });
+    q.saveRequestMessage.run(String(requestMessage.channelId), String(requestMessage.id), created.loanId, guildId);
+
+    // Private log copy: deliberately no buttons and no borrower interaction.
+    const logMessage = await logChannel.send({
+      embeds: [buildLoanEmbed(pendingLoan, 'pending')],
       allowedMentions: { parse: [] },
     });
-    q.saveMessage.run(String(channel.id), String(sent.id), created.loanId, guildId);
+    q.saveLogMessage.run(String(logMessage.channelId), String(logMessage.id), created.loanId, guildId);
   } catch (error) {
-    console.error('[Loans] Could not post the loan request:', error);
+    console.error('[Loans] Could not post the request or log:', error);
+    if (requestMessage) {
+      await requestMessage.edit({
+        embeds: [makeEmbed('Loan Request Cancelled', 'The loan log could not be created, so this request was cancelled.', WARNING_COLOR)],
+        components: [],
+        allowedMentions: { parse: [] },
+      }).catch(() => {});
+    }
     db.prepare(`DELETE FROM economy_loans WHERE id = ? AND guild_id = ? AND status = 'pending'`)
       .run(created.loanId, guildId);
-    return { ok: false, message: 'I could not post the loan request. Check the bot permissions in the loan log channel.' };
+    return {
+      ok: false,
+      message: 'I could not post the loan request and its private log. Check my channel permissions and try again.',
+    };
   }
 
   return {
     ok: true,
     pending: true,
     loan: q.getLoan.get(created.loanId, guildId),
+    requestMessage,
   };
 }
 
@@ -851,7 +942,7 @@ async function handleHistoryInteraction(interaction, viewerId, targetId, page) {
   });
 }
 
-async function onInteraction(interaction) {
+async function onInteraction(client, interaction) {
   if (!interaction.isButton?.() || !interaction.customId?.startsWith('loan:')) return;
   const parts = interaction.customId.split(':');
 
@@ -888,6 +979,9 @@ async function onInteraction(interaction) {
         components: [],
         allowedMentions: { parse: [] },
       });
+      // The interaction updated the public request message. Update only the
+      // separate private log copy here to avoid editing the request twice.
+      await updateLoanMessage(client, result.loan, { updateRequest: false });
       return;
     }
   } catch (error) {
@@ -904,7 +998,7 @@ async function onInteraction(interaction) {
 function init(client) {
   if (!client || client._loanHandlerInitialized) return;
   client._loanHandlerInitialized = true;
-  client.on('interactionCreate', interaction => onInteraction(interaction));
+  client.on('interactionCreate', interaction => onInteraction(client, interaction));
 
   const runStartup = async () => {
     await processOverdueLoans(client);
