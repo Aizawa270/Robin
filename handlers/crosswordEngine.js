@@ -52,6 +52,7 @@ const BOARD_IMAGE_PATH = path.join(
 
 const BOARD_FILENAME = 'crossword.png';
 const EMBED_COLOR = '#D9887F';
+const HINT_LIMIT = 3;
 
 const sessionsById = new Map();
 const sessionsByPlayer = new Map();
@@ -145,12 +146,23 @@ function buildEmbed(session, state = {}) {
     }
   );
 
+  embed.addFields({
+    name: 'Hints left',
+    value: String(Math.max(0, HINT_LIMIT - (session.hintsUsed || 0))),
+    inline: true,
+  });
+
   return embed;
 }
 
 function buildComponents(session) {
   const unsolved = SLOTS.filter(slot => !session.solvedSlots.has(slot.id));
   if (!unsolved.length) return [];
+
+  const hintsLeft = Math.max(
+    0,
+    HINT_LIMIT - Number(session.hintsUsed || 0)
+  );
 
   const guessButton = new ButtonBuilder()
     .setCustomId(`cw:${session.id}:guess`)
@@ -162,10 +174,17 @@ function buildComponents(session) {
     .setLabel('Shuffle letters')
     .setStyle(ButtonStyle.Secondary);
 
+  const hintButton = new ButtonBuilder()
+    .setCustomId(`cw:${session.id}:hint`)
+    .setLabel(`Hint (${hintsLeft} left)`)
+    .setStyle(ButtonStyle.Success)
+    .setDisabled(hintsLeft === 0);
+
   return [
     new ActionRowBuilder().addComponents(
       guessButton,
-      shuffleButton
+      shuffleButton,
+      hintButton
     ),
   ];
 }
@@ -355,7 +374,7 @@ function buildGuessPlacements(session, guesses) {
     return aOptions - bOptions || a.length - b.length;
   });
 
-  const placedLetters = new Map();
+  const placedLetters = new Map(session.hintedLetters || []);
   const usedSlots = new Set();
   const assignments = new Map();
 
@@ -529,6 +548,72 @@ async function submitGuess(interaction, session) {
   });
 }
 
+async function revealHint(interaction, session) {
+  const hintsUsed = Number(session.hintsUsed) || 0;
+
+  if (hintsUsed >= HINT_LIMIT) {
+    return replyEphemeral(
+      interaction,
+      'You have used all 3 hints for this puzzle.'
+    );
+  }
+
+  // Only choose cells that have not already been revealed or solved.
+  const candidates = [...session.cellLetters.entries()]
+    .filter(([key]) => !session.filledCells.has(key));
+
+  if (!candidates.length) {
+    return replyEphemeral(
+      interaction,
+      'There are no unrevealed letters left.'
+    );
+  }
+
+  await interaction.deferReply({ ephemeral: true });
+
+  const [key, letter] = candidates[
+    Math.floor(Math.random() * candidates.length)
+  ];
+
+  const previousDisplayLetters = Array.isArray(session.displayLetters)
+    ? [...session.displayLetters]
+    : session.displayLetters;
+
+  session.filledCells.add(key);
+  session.hintsUsed = hintsUsed + 1;
+
+  if (!(session.hintedLetters instanceof Map)) {
+    session.hintedLetters = new Map();
+  }
+
+  session.hintedLetters.set(key, String(letter).toUpperCase());
+
+  // Revealed letters disappear from the available letter pool.
+  session.displayLetters = shuffle(remainingLetters(session));
+
+  try {
+    await editGameMessage(session);
+  } catch (error) {
+    console.error('[Crossword] Hint update failed:', error);
+
+    // Restore state if the board image could not be updated.
+    session.filledCells.delete(key);
+    session.hintsUsed = hintsUsed;
+    session.hintedLetters.delete(key);
+    session.displayLetters = previousDisplayLetters;
+
+    return interaction.editReply({
+      content: 'I could not update the board. Your hint was not consumed.',
+    });
+  }
+
+  return interaction.editReply({
+    content:
+      `Hint used! **${String(letter).toUpperCase()}** has been revealed on the board. ` +
+      `You have **${HINT_LIMIT - session.hintsUsed} hints** left.`,
+  });
+}
+
 async function handleInteraction(interaction) {
   const parts = String(interaction.customId || '').split(':');
   if (parts.length < 3 || parts[0] !== 'cw') return;
@@ -543,6 +628,10 @@ async function handleInteraction(interaction) {
 
   if (session.denied) {
     return replyEphemeral(interaction, 'This is someone else’s crossword.');
+  }
+
+  if (action === 'hint' && interaction.isButton()) {
+    return revealHint(interaction, session);
   }
 
   if (action === 'guess' && interaction.isButton()) {
@@ -608,6 +697,8 @@ async function start(client, message) {
     filledCells: new Set(),
     solvedSlots: new Set(),
     displayLetters: puzzle.shuffledLetters,
+    hintsUsed: 0,
+    hintedLetters: new Map(),
     attempts: 0,
     startedAt: Date.now(),
   };
