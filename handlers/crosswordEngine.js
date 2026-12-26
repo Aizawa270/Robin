@@ -17,6 +17,23 @@ const {
 
 const { createCanvas, loadImage } = require('@napi-rs/canvas');
 
+const WORD_BANK = require('../data/crossword/word-bank.json');
+
+const VALID_WORDS = new Set(
+  Object.values(WORD_BANK.words || {})
+    .flat()
+    .map(entry => String(entry?.w || '').trim().toLowerCase())
+    .filter(Boolean)
+);
+
+// Explicitly allow the words used in the original example puzzle.
+for (const word of [
+  'hands', 'moscow', 'don', 'must',
+  'ohio', 'men', 'set', 'were',
+]) {
+  VALID_WORDS.add(word);
+}
+
 const {
   SLOTS,
   START_NUMBERS,
@@ -105,7 +122,7 @@ function buildEmbed(session, state = {}) {
     embed.setDescription([
       `**Available letters (${remainingLetters(session).length})**`,
       formatLetterPool(session),
-      'Press **Guess word** and enter any 3–6 letter word. Correct words are placed automatically.',
+      'Press **Guess word** and enter a valid 3–6 letter word. Placements adjust automatically as crossing words are found.',
       'Shared intersections are handled automatically.',
     ].join('\n\n'));
   }
@@ -294,37 +311,125 @@ function getSessionForInteraction(interaction, sessionId) {
   return session;
 }
 
-function canUseRemainingLetters(session, slot, guess) {
-  const available = new Map();
+function countLetters(letters) {
+  const counts = new Map();
 
-  for (const letter of remainingLetters(session)) {
-    available.set(letter, (available.get(letter) || 0) + 1);
+  for (const value of letters) {
+    const letter = String(value).toUpperCase();
+    counts.set(letter, (counts.get(letter) || 0) + 1);
   }
 
-  const needed = new Map();
-  let intersectionsMatch = true;
+  return counts;
+}
 
-  slot.cells.forEach(([row, col], index) => {
-    const key = cellId(row, col);
-    const letter = guess[index];
-
-    if (session.filledCells.has(key)) {
-      if (session.cellLetters.get(key) !== letter) {
-        intersectionsMatch = false;
-      }
-      return;
+function letterCountsFit(used, available) {
+  for (const [letter, count] of used.entries()) {
+    if (count > (available.get(letter) || 0)) {
+      return false;
     }
-
-    needed.set(letter, (needed.get(letter) || 0) + 1);
-  });
-
-  if (!intersectionsMatch) return false;
-
-  for (const [letter, count] of needed.entries()) {
-    if ((available.get(letter) || 0) < count) return false;
   }
 
   return true;
+}
+
+function buildGuessPlacements(session, guesses) {
+  const availableCounts = countLetters(
+    session.initialCellLetters.values()
+  );
+
+  const slotsByLength = new Map();
+
+  for (const slot of SLOTS) {
+    if (!slotsByLength.has(slot.cells.length)) {
+      slotsByLength.set(slot.cells.length, []);
+    }
+
+    slotsByLength.get(slot.cells.length).push(slot);
+  }
+
+  // Place words with fewer possible positions first.
+  const orderedGuesses = [...guesses].sort((a, b) => {
+    const aOptions = (slotsByLength.get(a.length) || []).length;
+    const bOptions = (slotsByLength.get(b.length) || []).length;
+
+    return aOptions - bOptions || a.length - b.length;
+  });
+
+  const placedLetters = new Map();
+  const usedSlots = new Set();
+  const assignments = new Map();
+
+  function search(index) {
+    if (index === orderedGuesses.length) {
+      return true;
+    }
+
+    const word = orderedGuesses[index];
+    const candidates = slotsByLength.get(word.length) || [];
+
+    for (const slot of candidates) {
+      if (usedSlots.has(slot.id)) continue;
+
+      const addedKeys = [];
+      let compatible = true;
+
+      for (let i = 0; i < slot.cells.length; i += 1) {
+        const [row, col] = slot.cells[i];
+        const key = cellId(row, col);
+        const letter = word[i].toUpperCase();
+
+        if (placedLetters.has(key)) {
+          if (placedLetters.get(key) !== letter) {
+            compatible = false;
+            break;
+          }
+        } else {
+          placedLetters.set(key, letter);
+          addedKeys.push(key);
+        }
+      }
+
+      if (compatible) {
+        const usedCounts = countLetters(placedLetters.values());
+
+        if (letterCountsFit(usedCounts, availableCounts)) {
+          usedSlots.add(slot.id);
+          assignments.set(word, slot.id);
+
+          if (search(index + 1)) {
+            return true;
+          }
+
+          assignments.delete(word);
+          usedSlots.delete(slot.id);
+        }
+      }
+
+      // Undo this attempted placement before trying another position.
+      for (const key of addedKeys) {
+        placedLetters.delete(key);
+      }
+    }
+
+    return false;
+  }
+
+  if (!search(0)) return null;
+
+  // Preserve the original unused letter pool, but draw guessed
+  // letters in their newly assigned board positions.
+  const cellLetters = new Map(session.initialCellLetters);
+
+  for (const [key, letter] of placedLetters.entries()) {
+    cellLetters.set(key, letter);
+  }
+
+  return {
+    cellLetters,
+    filledCells: new Set(placedLetters.keys()),
+    solvedSlots: new Set(assignments.values()),
+    assignments,
+  };
 }
 
 async function showGuessModal(interaction, session) {
@@ -359,35 +464,42 @@ async function submitGuess(interaction, session) {
     );
   }
 
+  if (!VALID_WORDS.has(guess)) {
+    return replyEphemeral(
+      interaction,
+      'I could not find that word in my word bank. Try another.'
+    );
+  }
+
+  if (session.guesses.includes(guess)) {
+    return replyEphemeral(
+      interaction,
+      'You already guessed that word!'
+    );
+  }
+
   await interaction.deferReply({ ephemeral: true });
   session.attempts += 1;
 
-  // Find the correct unanswered position automatically.
-  // The uppercase conversion is important because board letters
-  // are stored in uppercase while word-bank answers are lowercase.
-  const matchedSlot = SLOTS.find(slot =>
-    !session.solvedSlots.has(slot.id) &&
-    slot.cells.length === guess.length &&
-    session.answers[slot.id] === guess &&
-    canUseRemainingLetters(session, slot, guess.toUpperCase())
-  );
+  const nextGuesses = [...session.guesses, guess];
+  const placement = buildGuessPlacements(session, nextGuesses);
 
-  if (!matchedSlot) {
+  if (!placement) {
     await session.message.edit({
       embeds: [buildEmbed(session)],
       components: buildComponents(session),
     }).catch(() => {});
 
     return interaction.editReply({
-      content: 'Not quite! That word does not fit any remaining position. Try another.',
+      content: 'That word conflicts with the available letters or existing intersections. Try another word.',
     });
   }
 
-  for (const [row, col] of matchedSlot.cells) {
-    session.filledCells.add(cellId(row, col));
-  }
-
-  session.solvedSlots.add(matchedSlot.id);
+  // Commit the complete, consistent arrangement.
+  session.guesses = nextGuesses;
+  session.cellLetters = placement.cellLetters;
+  session.filledCells = placement.filledCells;
+  session.solvedSlots = placement.solvedSlots;
   session.displayLetters = shuffle(remainingLetters(session));
 
   const complete = session.solvedSlots.size === SLOTS.length;
@@ -396,6 +508,7 @@ async function submitGuess(interaction, session) {
     await editGameMessage(session, { complete });
   } catch (error) {
     console.error('[Crossword] Could not update the board image:', error);
+
     return interaction.editReply({
       content: 'The word was accepted, but I could not refresh the board image. Please contact a server administrator.',
     });
@@ -411,7 +524,7 @@ async function submitGuess(interaction, session) {
 
   return interaction.editReply({
     content:
-      `Correct! **${guess.toUpperCase()}** was automatically placed. ` +
+      `Correct! **${guess.toUpperCase()}** was placed automatically. ` +
       `**${SLOTS.length - session.solvedSlots.size} words** left.`,
   });
 }
@@ -489,8 +602,9 @@ async function start(client, message) {
     channelId: message.channel.id,
     message: null,
     difficulty: puzzle.difficulty,
-    answers: puzzle.answers,
-    cellLetters: puzzle.cellLetters,
+    initialCellLetters: new Map(puzzle.cellLetters),
+    cellLetters: new Map(puzzle.cellLetters),
+    guesses: [],
     filledCells: new Set(),
     solvedSlots: new Set(),
     displayLetters: puzzle.shuffledLetters,
