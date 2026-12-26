@@ -10,7 +10,6 @@ const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  StringSelectMenuBuilder,
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
@@ -47,10 +46,6 @@ function playerKey(guildId, userId) {
   return `${guildId}:${userId}`;
 }
 
-function getSlot(slotId) {
-  return SLOTS.find(slot => slot.id === slotId) || null;
-}
-
 function remainingLetters(session) {
   const letters = [];
 
@@ -80,7 +75,6 @@ function buildEmbed(session, state = {}) {
   const complete = Boolean(state.complete);
   const ended = Boolean(state.ended);
   const solvedCount = session.solvedSlots.size;
-  const selectedSlot = getSlot(session.selectedSlot);
 
   const embed = new EmbedBuilder()
     .setColor(EMBED_COLOR)
@@ -108,22 +102,12 @@ function buildEmbed(session, state = {}) {
       `**Guesses:** ${session.attempts}`
     );
   } else {
-    const description = [
+    embed.setDescription([
       `**Available letters (${remainingLetters(session).length})**`,
       formatLetterPool(session),
-      'Choose a numbered word slot, then press **Enter word**. There are no clues — find the words from the letter pool.',
-      'Letters at shared intersections are used by both words.',
-    ];
-
-    if (selectedSlot && !session.solvedSlots.has(selectedSlot.id)) {
-      description.splice(
-        3,
-        0,
-        `**Selected:** ${selectedSlot.number} ${selectedSlot.direction} · ${selectedSlot.cells.length} letters`
-      );
-    }
-
-    embed.setDescription(description.join('\n\n'));
+      'Press **Guess word** and enter any 3–6 letter word. Correct words are placed automatically.',
+      'Shared intersections are handled automatically.',
+    ].join('\n\n'));
   }
 
   embed.addFields(
@@ -151,44 +135,22 @@ function buildComponents(session) {
   const unsolved = SLOTS.filter(slot => !session.solvedSlots.has(slot.id));
   if (!unsolved.length) return [];
 
-  const select = new StringSelectMenuBuilder()
-    .setCustomId(`cw:${session.id}:slot`)
-    .setPlaceholder(
-      session.selectedSlot
-        ? `Selected: ${getSlot(session.selectedSlot)?.number || ''} ${getSlot(session.selectedSlot)?.direction || ''}`
-        : 'Choose a word slot'
-    )
-    .addOptions(
-      unsolved.map(slot => ({
-        label: `${slot.number} ${slot.direction} · ${slot.cells.length} letters`,
-        value: slot.id,
-        description: slot.direction === 'Across'
-          ? 'A horizontal word'
-          : 'A vertical word',
-      }))
-    );
-
-  const selectRow = new ActionRowBuilder().addComponents(select);
-
-  const enterButton = new ButtonBuilder()
-    .setCustomId(`cw:${session.id}:enter`)
-    .setLabel('Enter word')
-    .setStyle(ButtonStyle.Primary)
-    .setDisabled(
-      !session.selectedSlot || session.solvedSlots.has(session.selectedSlot)
-    );
+  const guessButton = new ButtonBuilder()
+    .setCustomId(`cw:${session.id}:guess`)
+    .setLabel('Guess word')
+    .setStyle(ButtonStyle.Primary);
 
   const shuffleButton = new ButtonBuilder()
     .setCustomId(`cw:${session.id}:shuffle`)
     .setLabel('Shuffle letters')
     .setStyle(ButtonStyle.Secondary);
 
-  const actionRow = new ActionRowBuilder().addComponents(
-    enterButton,
-    shuffleButton
-  );
-
-  return [selectRow, actionRow];
+  return [
+    new ActionRowBuilder().addComponents(
+      guessButton,
+      shuffleButton
+    ),
+  ];
 }
 
 async function getBoardImage() {
@@ -366,24 +328,18 @@ function canUseRemainingLetters(session, slot, guess) {
 }
 
 async function showGuessModal(interaction, session) {
-  const slot = getSlot(session.selectedSlot);
-
-  if (!slot || session.solvedSlots.has(slot.id)) {
-    return replyEphemeral(interaction, 'Choose an unsolved word slot first.');
-  }
-
   const modal = new ModalBuilder()
-    .setCustomId(`cw:${session.id}:guess:${slot.id}`)
-    .setTitle(`Guess ${slot.number} ${slot.direction}`);
+    .setCustomId(`cw:${session.id}:guess`)
+    .setTitle('Guess a word');
 
   const wordInput = new TextInputBuilder()
     .setCustomId('word')
-    .setLabel(`Enter the ${slot.cells.length}-letter word`)
+    .setLabel('Enter a 3–6 letter word')
     .setStyle(TextInputStyle.Short)
-    .setMinLength(slot.cells.length)
-    .setMaxLength(slot.cells.length)
+    .setMinLength(3)
+    .setMaxLength(6)
     .setRequired(true)
-    .setPlaceholder('Type your word');
+    .setPlaceholder('Type your guess');
 
   modal.addComponents(
     new ActionRowBuilder().addComponents(wordInput)
@@ -392,45 +348,46 @@ async function showGuessModal(interaction, session) {
   return interaction.showModal(modal);
 }
 
-async function submitGuess(interaction, session, slotId) {
-  const slot = getSlot(slotId);
-  if (!slot || session.solvedSlots.has(slotId)) {
-    return replyEphemeral(interaction, 'That word slot is no longer available.');
-  }
-
+async function submitGuess(interaction, session) {
   const rawGuess = interaction.fields.getTextInputValue('word') || '';
   const guess = rawGuess.trim().toLowerCase();
 
-  if (!/^[a-z]+$/.test(guess) || guess.length !== slot.cells.length) {
+  if (!/^[a-z]{3,6}$/.test(guess)) {
     return replyEphemeral(
       interaction,
-      `Enter exactly ${slot.cells.length} letters.`
+      'Enter a word containing 3 to 6 English letters.'
     );
   }
 
   await interaction.deferReply({ ephemeral: true });
   session.attempts += 1;
 
-  const correctAnswer = session.answers[slotId];
-  const correct = guess === correctAnswer;
+  // Find the correct unanswered position automatically.
+  // The uppercase conversion is important because board letters
+  // are stored in uppercase while word-bank answers are lowercase.
+  const matchedSlot = SLOTS.find(slot =>
+    !session.solvedSlots.has(slot.id) &&
+    slot.cells.length === guess.length &&
+    session.answers[slot.id] === guess &&
+    canUseRemainingLetters(session, slot, guess.toUpperCase())
+  );
 
-  if (!correct || !canUseRemainingLetters(session, slot, guess)) {
+  if (!matchedSlot) {
     await session.message.edit({
       embeds: [buildEmbed(session)],
       components: buildComponents(session),
     }).catch(() => {});
 
     return interaction.editReply({
-      content: 'Not quite. Try another word.',
+      content: 'Not quite! That word does not fit any remaining position. Try another.',
     });
   }
 
-  for (const [row, col] of slot.cells) {
+  for (const [row, col] of matchedSlot.cells) {
     session.filledCells.add(cellId(row, col));
   }
 
-  session.solvedSlots.add(slotId);
-  session.selectedSlot = null;
+  session.solvedSlots.add(matchedSlot.id);
   session.displayLetters = shuffle(remainingLetters(session));
 
   const complete = session.solvedSlots.size === SLOTS.length;
@@ -446,13 +403,16 @@ async function submitGuess(interaction, session, slotId) {
 
   if (complete) {
     removeSession(session);
+
     return interaction.editReply({
       content: `You completed the crossword in **${session.attempts} guesses**!`,
     });
   }
 
   return interaction.editReply({
-    content: `Correct! **${slot.number} ${slot.direction}** is filled. ${SLOTS.length - session.solvedSlots.size} words left.`,
+    content:
+      `Correct! **${guess.toUpperCase()}** was automatically placed. ` +
+      `**${SLOTS.length - session.solvedSlots.size} words** left.`,
   });
 }
 
@@ -472,23 +432,7 @@ async function handleInteraction(interaction) {
     return replyEphemeral(interaction, 'This is someone else’s crossword.');
   }
 
-  if (action === 'slot' && interaction.isStringSelectMenu()) {
-    const slotId = interaction.values[0];
-    const slot = getSlot(slotId);
-
-    if (!slot || session.solvedSlots.has(slotId)) {
-      return replyEphemeral(interaction, 'Choose an unsolved word slot.');
-    }
-
-    session.selectedSlot = slotId;
-
-    return interaction.update({
-      embeds: [buildEmbed(session)],
-      components: buildComponents(session),
-    });
-  }
-
-  if (action === 'enter' && interaction.isButton()) {
+  if (action === 'guess' && interaction.isButton()) {
     return showGuessModal(interaction, session);
   }
 
@@ -502,8 +446,7 @@ async function handleInteraction(interaction) {
   }
 
   if (action === 'guess' && interaction.isModalSubmit()) {
-    const slotId = parts[3];
-    return submitGuess(interaction, session, slotId);
+    return submitGuess(interaction, session);
   }
 }
 
@@ -550,7 +493,6 @@ async function start(client, message) {
     cellLetters: puzzle.cellLetters,
     filledCells: new Set(),
     solvedSlots: new Set(),
-    selectedSlot: null,
     displayLetters: puzzle.shuffledLetters,
     attempts: 0,
     startedAt: Date.now(),
